@@ -1,49 +1,75 @@
 #!/bin/bash
 
-##############################
-#       Job blueprint        #
-##############################
-
-#SBATCH --job-name=pwo_j1j2_square_v2
-#SBATCH --output=/network/scratch/j/juan.duque/slurm_output/slurm-%j.out
-#SBATCH --error=/network/scratch/j/juan.duque/slurm_output/job-%j.out
-
+#SBATCH --job-name=2d_j1j2
+#SBATCH --output=logs/%x_%A_%a.out
+#SBATCH --error=logs/%x_%A_%a.err
+#SBATCH --array=0-19
 #SBATCH -N 1
 #SBATCH -n 1
 #SBATCH --mem=40G
-#SBATCH --time=0-00:59:00
-#SBATCH --gres=gpu:l40s:1
-#SBATCH --partition=long
-#SBATCH --cpus-per-task=6
+#SBATCH --time=0-04:00:00
+#SBATCH --gres=gpu:1
+#SBATCH --partition=gpu-short
+#SBATCH --constraint=A100.80G
+#SBATCH --cpus-per-task=8
 
+set -euo pipefail
+
+cd "$SLURM_SUBMIT_DIR"
 module purge
-eval "$(conda shell.bash hook)"
-conda deactivate
-
+module load ALICE/default
+module load CUDA/12.4.0
 export HYDRA_FULL_ERROR=1
-export HF_HOME="/home/mila/j/juan.duque/scratch/huggingface"
-export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
-export TF_GPU_ALLOCATOR="cuda_malloc_async"
-
 source .venv/bin/activate
+set -a
+if [[ -f "$SLURM_SUBMIT_DIR/.env" ]]; then
+  source "$SLURM_SUBMIT_DIR/.env"
+fi
+set +a
 
-SEED=${1:-42}
-CONN_CHUNK_SIZE=${2:-8}
-N_SAMPLES=${3:-2048}
-PPO_EPOCHS=${4:-4}
-WANDB_MODE=${5:-online}
+TASK_ID=${SLURM_ARRAY_TASK_ID:?SLURM_ARRAY_TASK_ID is required}
+if (( TASK_ID < 0 || TASK_ID > 19 )); then
+  printf 'Invalid array task ID: %s\n' "$TASK_ID" >&2
+  exit 1
+fi
+SEED=$((TASK_ID % 10))
 
-shift 5 || true
-EXTRA_OVERRIDES="$*"
+if (( TASK_ID < 10 )); then
+  METHOD=pwo
+  METHOD_ARGS=(
+    ppo_epochs=4
+    normalize_advantage=true
+    normalize_imag_advantage=true
+    peak_lr=0.0001
+    transition_steps=40000
+  )
+else
+  METHOD=adam
+  METHOD_ARGS=(
+    ppo_epochs=1
+    normalize_advantage=false
+    normalize_imag_advantage=false
+    peak_lr=0.0003
+    transition_steps=10000
+  )
+fi
 
-CMD="python -m src.2d.pwo_j1j2_square_v2 \
-  seed=${SEED} \
-  local_energy_conn_chunk_size=${CONN_CHUNK_SIZE} \
-  n_samples=${N_SAMPLES} \
-  ppo_epochs=${PPO_EPOCHS} \
-  wandb_mode=${WANDB_MODE} \
-  ${EXTRA_OVERRIDES}"
+OUTPUT_ROOT=${OUTPUT_ROOT:-"$SLURM_SUBMIT_DIR/outputs/2d"}
+RUN_DIR="$OUTPUT_ROOT/${SLURM_ARRAY_JOB_ID:?SLURM_ARRAY_JOB_ID is required}/$METHOD/seed_$SEED"
+CMD=(
+  python -m src.2d.pwo_j1j2_square
+  "seed=$SEED"
+  lr_schedule_type=cosine_onecycle
+  "wandb_mode=${WANDB_MODE:-online}"
+  "wandb_project=${WANDB_PROJECT:-square_lattice}"
+  "wandb_run_name=${METHOD}_j1j2_2d_seed_${SEED}"
+  "wandb_tags='2d,j1j2,$METHOD'"
+  "output_directory=$RUN_DIR"
+  "${METHOD_ARGS[@]}"
+  "$@"
+)
 
-stdbuf -o0 echo "Executing command: $CMD"
-
-eval $CMD
+printf 'Executing:'
+printf ' %q' "${CMD[@]}"
+printf '\n'
+exec "${CMD[@]}"

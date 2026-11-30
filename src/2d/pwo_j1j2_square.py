@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import math
+import time
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -410,7 +411,7 @@ def main(cfg: Args) -> None:
 
     cache_dtype = cache_dtype_from_string(cfg.kv_cache_dtype)
 
-    output_dir = Path(cfg.output_directory)
+    output_dir = Path(cfg.output_directory).resolve()
     ckpt_dir = output_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     checkpointer = ocp.StandardCheckpointer()
@@ -689,6 +690,7 @@ def main(cfg: Args) -> None:
             jnp.sum(e_real),
             jnp.sum(e_real**2),
             jnp.sum(e_imag),
+            jnp.sum(e_imag**2),
             jnp.sum(jnp.abs(e_imag)),
             jnp.sum(sample_surprisal),
             jnp.sum(sample_surprisal**2),
@@ -704,6 +706,7 @@ def main(cfg: Args) -> None:
         total_real = 0.0
         total_real_sq = 0.0
         total_imag = 0.0
+        total_imag_sq = 0.0
         total_abs_imag = 0.0
         total_entropy = 0.0
         total_entropy_sq = 0.0
@@ -722,6 +725,7 @@ def main(cfg: Args) -> None:
                 real_sum,
                 real_sq_sum,
                 imag_sum,
+                imag_sq_sum,
                 abs_imag_sum,
                 entropy_sum,
                 entropy_sq_sum,
@@ -738,6 +742,7 @@ def main(cfg: Args) -> None:
             total_real += float(real_sum)
             total_real_sq += float(real_sq_sum)
             total_imag += float(imag_sum)
+            total_imag_sq += float(imag_sq_sum)
             total_abs_imag += float(abs_imag_sum)
             total_entropy += float(entropy_sum)
             total_entropy_sq += float(entropy_sq_sum)
@@ -751,6 +756,7 @@ def main(cfg: Args) -> None:
         energy_real = total_real / total_n
         variance_real = max(total_real_sq / total_n - energy_real**2, 0.0)
         energy_imag = total_imag / total_n
+        variance_imag = max(total_imag_sq / total_n - energy_imag**2, 0.0)
         abs_imag_mean = total_abs_imag / total_n
         entropy_mean = total_entropy / total_n
         entropy_var = max(total_entropy_sq / total_n - entropy_mean**2, 0.0)
@@ -762,6 +768,7 @@ def main(cfg: Args) -> None:
             "eval_E_mean_real": energy_real,
             "eval_E_mean_imag": energy_imag,
             "eval_E_var_real": variance_real,
+            "eval_E_var_complex": variance_real + variance_imag,
             "eval_abs_E_imag_mean": abs_imag_mean,
             "eval_entropy": entropy_mean,
             "eval_entropy_std": entropy_std,
@@ -769,6 +776,7 @@ def main(cfg: Args) -> None:
             "eval_entropy_frac_max": entropy_frac_max,
             "eval_entropy_max": entropy_max,
             "eval_V_score": float(n_sites * variance_real / denom),
+            "eval_V_score_complex": float(n_sites * (variance_real + variance_imag) / denom),
             "eval_magnetization_mean": total_mag / total_n,
             "eval_magnetization_abs_mean": total_abs_mag / total_n,
             "eval_magnetization_deviation_abs_mean": total_abs_mag_deviation / total_n,
@@ -815,14 +823,17 @@ def main(cfg: Args) -> None:
         return state, metrics, batch
 
     eval_base_key = jax.random.PRNGKey(cfg.seed + 20_000)
+    training_start = time.monotonic()
 
     for it in range(cfg.n_iter):
         state, metrics, batch = train_iter(state)
+        jax.block_until_ready(state.params)
+        elapsed = time.monotonic() - training_start
 
         if it % cfg.log_every == 0:
             current_lr = float(lr_schedule(state.step))
             msg = (
-                f"it={it:04d}  loss={float(metrics['loss']): .6f}  "
+                f"it={it:04d}  elapsed={elapsed:.2f}s  loss={float(metrics['loss']): .6f}  "
                 f"Lreal={float(metrics['loss_real']): .6f}  "
                 f"Lphase={float(metrics['loss_phase']): .6f}  "
                 f"E_real={float(metrics['E_mean_real']): .6f} ± {float(metrics['E_std_real']): .6f}  "
@@ -845,6 +856,7 @@ def main(cfg: Args) -> None:
             if cfg.wandb_mode != "disabled":
                 log_dict = {
                     "iter": it,
+                    "elapsed_seconds": elapsed,
                     "lr": current_lr,
                     **{k: float(v) for k, v in metrics.items()},
                 }
@@ -853,9 +865,10 @@ def main(cfg: Args) -> None:
         if cfg.eval_every > 0 and (it % cfg.eval_every == 0 or it == cfg.n_iter - 1):
             eval_key = jax.random.fold_in(eval_base_key, it)
             eval_metrics = evaluate(state, eval_key)
+            eval_metrics["elapsed_seconds"] = time.monotonic() - training_start
 
             eval_msg = (
-                f"[eval] it={it:04d}  "
+                f"[eval] it={it:04d}  elapsed={eval_metrics['elapsed_seconds']:.2f}s  "
                 f"E_real={eval_metrics['eval_E_mean_real']:.8f}  "
                 f"E_imag={eval_metrics['eval_E_mean_imag']:.8e}  "
                 f"Var_real={eval_metrics['eval_E_var_real']:.8e}  "
@@ -876,14 +889,16 @@ def main(cfg: Args) -> None:
         if cfg.save_checkpoint_every > 0 and it > 0 and it % cfg.save_checkpoint_every == 0:
             checkpointer.save(
                 ckpt_dir / f"iter_{it:07d}",
-                args=ocp.args.StandardSave(state.params),
+                state.params,
             )
 
     final_ckpt_path = ckpt_dir / "final"
-    checkpointer.save(final_ckpt_path, args=ocp.args.StandardSave(state.params))
+    checkpointer.save(final_ckpt_path, state.params)
+    checkpointer.wait_until_finished()
     print(f"Saved final checkpoint to {final_ckpt_path}")
 
     final_metrics = evaluate(state, jax.random.PRNGKey(cfg.seed + 30_000))
+    final_metrics["elapsed_seconds"] = time.monotonic() - training_start
     print(
         "Final sampled energy: "
         f"{final_metrics['eval_E_mean_real']:.10f} + "
@@ -895,10 +910,12 @@ def main(cfg: Args) -> None:
 
     if cfg.wandb_mode != "disabled":
         wandb.log({
+            "final_elapsed_seconds": final_metrics["elapsed_seconds"],
             "final_E_real": float(final_metrics["eval_E_mean_real"]),
             "final_E_imag": float(final_metrics["eval_E_mean_imag"]),
             "final_E_per_site": float(final_metrics["eval_E_mean_real"] / n_sites),
             "final_V_score": float(final_metrics["eval_V_score"]),
+            "final_V_score_complex": float(final_metrics["eval_V_score_complex"]),
             "final_entropy": float(final_metrics["eval_entropy"]),
             "final_entropy_per_site": float(final_metrics["eval_entropy_per_site"]),
             "final_entropy_frac_max": float(final_metrics["eval_entropy_frac_max"]),
